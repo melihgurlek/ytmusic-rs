@@ -251,7 +251,7 @@ unsafe extern "C" {
 }
 
 const PREPROCESS: &str = r#"
-var __prepared = jsc({
+var __prepared = (typeof jsc === "function" ? jsc : jsc.default)({
   type: "player",
   player: __player,
   requests: [],
