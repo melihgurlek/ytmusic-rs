@@ -14,6 +14,9 @@ use crate::context::Client;
 
 const API_BASE: &str = "https://www.youtube.com/youtubei/v1/";
 const MUSIC_API_BASE: &str = "https://music.youtube.com/youtubei/v1/";
+/// How long a failed solver build is remembered before a request tries again. Building one
+/// parses the whole player script, so retrying on every request stalls playback for minutes.
+const SOLVER_RETRY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// Where YouTube Music uploads a playlist's own picture before `edit_playlist` attaches it.
 const THUMBNAIL_UPLOAD: &str =
     "https://music.youtube.com/playlist_image_upload/playlist_custom_thumbnail";
@@ -48,6 +51,9 @@ pub struct YtMusic {
     pub(crate) http: reqwest::Client,
     visitor: RwLock<Option<String>>,
     solver: RwLock<Option<std::sync::Arc<crate::deobf::Solver>>>,
+    /// When building the solver last failed, and why. Building one parses the whole player
+    /// script (seconds, hundreds of MB), so a failure is not retried on every request.
+    solver_failed: std::sync::Mutex<Option<(std::time::Instant, String)>>,
     player_cache: Option<PathBuf>,
     authed: Option<Authed>,
     authuser: usize,
@@ -106,6 +112,7 @@ impl YtMusic {
             http: reqwest::Client::new(),
             visitor: RwLock::new(None),
             solver: RwLock::new(None),
+            solver_failed: Default::default(),
             player_cache: None,
             authed: None,
             authuser: 0,
@@ -415,14 +422,27 @@ impl YtMusic {
         if let Some(ready) = slot.clone() {
             return Ok(ready);
         }
+        if let Some((at, why)) = self.solver_failed.lock().unwrap().as_ref() {
+            if at.elapsed() < SOLVER_RETRY {
+                bail!("the deobfuscator failed {}s ago: {why}", at.elapsed().as_secs());
+            }
+        }
         let cache = self.player_cache.clone();
         let script = crate::deobf::fetch(&self.http, cache.as_deref()).await?;
         let id = script.id.clone();
         let started = std::time::Instant::now();
-        let solver =
-            tokio::task::spawn_blocking(move || crate::deobf::Solver::start(script, cache))
-                .await
-                .context("the deobfuscator did not start")??;
+        let built = tokio::task::spawn_blocking(move || crate::deobf::Solver::start(script, cache))
+            .await
+            .context("the deobfuscator did not start")
+            .and_then(|built| built);
+        let solver = match built {
+            Ok(solver) => solver,
+            Err(error) => {
+                log::warn!("deobf: player {id} yields no solver: {error:#}");
+                *self.solver_failed.lock().unwrap() = Some((std::time::Instant::now(), format!("{error:#}")));
+                return Err(error);
+            }
+        };
         log::debug!("deobf: player {id} ready in {:?}", started.elapsed());
         let solver = std::sync::Arc::new(solver);
         *slot = Some(solver.clone());
